@@ -24,9 +24,9 @@ certificate, and `attestations: write` for release artifact attestations. Checko
 credentials are not persisted. The workflow installs a fixed gitsign release and
 verifies its published SHA-256 checksum before use.
 
-The workflow signs and locally verifies the tag before it builds release assets.
-It pushes that exact tag immediately before creating the GitHub release, and
-`gh release create --verify-tag` refuses to create a replacement tag.
+The coordinated release signs and verifies the tag before building its assets.
+The Govern-only release checks the built archives before signing. Both publish the
+verified tag and use `gh release create --verify-tag` when creating the release.
 
 ## Verify a release tag
 
@@ -64,6 +64,22 @@ release that ships the same govern version leaves the existing tag alone. The co
 verify it with `tag=govern/vX.Y.Z`. A `go install` of a version whose tag does not verify
 against this policy is a build of someone else's commit.
 
+### Publishing a Govern-only release
+
+After the Govern changes have been reviewed and merged, dispatch the existing signing workflow on
+master with the version in `govern/VERSION`. The default is a dry run. It smoke-tests the five
+archives and uploads the manifest, checksums, installer and CycloneDX SBOM as a workflow artifact.
+
+```sh
+gh workflow run deploy.yml --repo decionis/agentsafe --ref master -f govern_version=2.3.0
+```
+
+To publish those assets, repeat the dispatch with `-f release_dry_run=false`. The workflow signs
+`govern/v2.3.0` at its tested commit, attests the files and publishes a release under that tag.
+AgentSafe's package versions and latest release continue on their own schedule. A retry on the same
+commit can finish a draft. The workflow checks the tag signature and every existing asset digest.
+Use the attached `govern-release.json` to update the Action, Azure DevOps and Jenkins pins.
+
 ## The Go verifier's module tag
 
 The Go implementation of the Verifying Provider Profile, `verifiers/envoy`, is a module of its
@@ -74,9 +90,10 @@ issuer, on the same commit, and left alone by every later release. Verify it wit
 
 ## Maintainer signing and rotation
 
-Release tags are created only by `.github/workflows/deploy.yml` on a push to
-`master`; maintainers do not manually create release tags. A dry run exercises
-the release build without requesting a signing identity or creating a tag.
+Only `.github/workflows/deploy.yml` creates release tags. A push to `master`
+starts the coordinated release. An explicit dispatch on `master` can publish
+Govern independently. A dry run exercises the release build without requesting
+a signing identity or creating a tag.
 
 There is no private key to rotate. The workflow path, repository, branch, GitHub
 Actions issuer, pinned gitsign version, and checksum form the maintained trust

@@ -1,7 +1,6 @@
-# A pull request an AI agent opened is decided before it merges. The gate is
-# advisory here (no wrapped command), so the verdict is an output the merge
-# step reads; wrapping the merge command instead makes it enforced.
-name: Govern agent-authored pull requests
+# Govern reads the changed paths and authorship from the checkout. Require
+# this check in the branch rules to hold a merge on ESCALATE or BLOCK.
+name: Govern pull requests before they merge
 
 on:
   pull_request:
@@ -16,39 +15,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0 # the whole history, so the verdict names what the pull request changed
 
-      - name: Detect an agent author
-        id: detect
-        env:
-          AUTHOR: ${{ github.event.pull_request.user.login }}
-          BODY: ${{ github.event.pull_request.body }}
-        run: |
-          agent=false
-          case "$AUTHOR" in *"[bot]"*|*claude*|*copilot*|*cursor*|*codex*|*openhands*) agent=true ;; esac
-          case "$BODY" in *"Generated with"*|*"Co-Authored-By: Claude"*|*"Co-authored-by: Copilot"*) agent=true ;; esac
-          echo "ai_generated=$agent" >> "$GITHUB_OUTPUT"
-
-      - name: Decide
-        id: gate
+      - name: Check the pull request
         uses: decionis/govern@v2
         with:
           api-key: ${{ secrets.DECIONIS_API_KEY }}
           tenant-id: ${{ vars.DECIONIS_TENANT_ID }}
-          action: agent-pull-request
+          action: pull_request.merge
           resource: pr:${{ github.event.pull_request.number }}
-          fail-on: never
           comment: "true"
-          payload: |
-            {
-              "author": "${{ github.event.pull_request.user.login }}",
-              "agent_generated": ${{ steps.detect.outputs.ai_generated }},
-              "changed_files": ${{ github.event.pull_request.changed_files }},
-              "additions": ${{ github.event.pull_request.additions }},
-              "deletions": ${{ github.event.pull_request.deletions }}
-            }
-
-      - name: Merge when allowed
-        if: steps.gate.outputs.decision == 'ALLOW' && steps.detect.outputs.ai_generated == 'true'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh pr merge --auto --squash "${{ github.event.pull_request.html_url }}"
+          fail-on: block_or_escalate

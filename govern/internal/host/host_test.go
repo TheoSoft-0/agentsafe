@@ -16,6 +16,9 @@ func TestDetectReadsTheRunnersOwnVariables(t *testing.T) {
 		{map[string]string{"GITHUB_ACTIONS": "true"}, GitHub},
 		{map[string]string{"GITLAB_CI": "true"}, GitLab},
 		{map[string]string{"JENKINS_URL": "https://ci.example/", "BUILD_NUMBER": "3"}, Jenkins},
+		{map[string]string{"TF_BUILD": "True"}, AzurePipelines},
+		{map[string]string{"TF_BUILD": "true", "BUILD_NUMBER": "20261227.1", "JENKINS_URL": "https://ci.example/"}, AzurePipelines},
+		{map[string]string{"TF_BUILD": "False"}, Generic},
 		{map[string]string{"JENKINS_URL": "https://ci.example/"}, Generic},
 		{map[string]string{"CI": "true"}, Generic},
 	}
@@ -62,5 +65,16 @@ func TestPlainLoggerKeepsOneLinePerMessage(t *testing.T) {
 	p.Group("title", "body\nmore")
 	if got := out.String(); !strings.HasPrefix(got, "govern: a b\ngovern: warning: w\ngovern: error: e\ngovern: title\n  body\n  more\n") {
 		t.Fatalf("%q", got)
+	}
+}
+
+func TestPlainLoggerSendsWarningsAndErrorsToErr(t *testing.T) {
+	var out, errOut bytes.Buffer
+	p := Plain{Out: &out, Err: &errOut}
+	p.Notice("n")
+	p.Warning("w")
+	p.Error("e")
+	if out.String() != "govern: n\n" || errOut.String() != "govern: warning: w\ngovern: error: e\n" {
+		t.Fatalf("%q %q", out.String(), errOut.String())
 	}
 }

@@ -1,6 +1,7 @@
 // Package generic is any other runner: the facts come from GOVERN_* variables
 // the pipeline sets (GOVERN_REPOSITORY, GOVERN_REF, GOVERN_SHA,
-// GOVERN_RUN_URL, GOVERN_RUN_ID, GOVERN_ACTOR, GOVERN_ENVIRONMENT), outputs
+// GOVERN_RUN_URL, GOVERN_RUN_ID, GOVERN_ACTOR, GOVERN_ENVIRONMENT,
+// GOVERN_BASE_REF, GOVERN_HEAD_REF), outputs
 // go to a dotenv file, and lines are plain.
 package generic
 
@@ -16,6 +17,7 @@ import (
 type Host struct {
 	env   host.Environment
 	out   io.Writer
+	err   io.Writer
 	facts host.Facts
 }
 
@@ -34,6 +36,8 @@ func New(env host.Environment, out io.Writer) *Host {
 		RunURL:      env("GOVERN_RUN_URL"),
 		Workflow:    env("GOVERN_WORKFLOW"),
 		Environment: env("GOVERN_ENVIRONMENT"),
+		BaseRef:     env("GOVERN_BASE_REF"),
+		HeadRef:     env("GOVERN_HEAD_REF"),
 	}}
 }
 
@@ -58,14 +62,23 @@ func (h *Host) Summary(markdown string) error {
 // Comment has no surface here.
 func (h *Host) Comment(context.Context, string) (bool, error) { return false, nil }
 
+// WithStderr sends warnings and errors to w, so they stand apart from the
+// job's own output.
+func (h *Host) WithStderr(w io.Writer) *Host {
+	h.err = w
+	return h
+}
+
+func (h *Host) plain() host.Plain { return host.Plain{Out: h.out, Err: h.err} }
+
 // Notice writes a plain line.
-func (h *Host) Notice(message string) { host.Plain{Out: h.out}.Notice(message) }
+func (h *Host) Notice(message string) { h.plain().Notice(message) }
 
 // Warning writes a warning line.
-func (h *Host) Warning(message string) { host.Plain{Out: h.out}.Warning(message) }
+func (h *Host) Warning(message string) { h.plain().Warning(message) }
 
 // Error writes an error line.
-func (h *Host) Error(message string) { host.Plain{Out: h.out}.Error(message) }
+func (h *Host) Error(message string) { h.plain().Error(message) }
 
 // Group writes a titled block.
-func (h *Host) Group(title, body string) { host.Plain{Out: h.out}.Group(title, body) }
+func (h *Host) Group(title, body string) { h.plain().Group(title, body) }

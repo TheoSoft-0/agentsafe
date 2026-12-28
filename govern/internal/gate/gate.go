@@ -14,11 +14,13 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
 	"github.com/decionis/agent-safe-pipeline/govern/v2/internal/authority"
 	"github.com/decionis/agent-safe-pipeline/govern/v2/internal/change"
+	"github.com/decionis/agent-safe-pipeline/govern/v2/internal/change/facts"
 	"github.com/decionis/agent-safe-pipeline/govern/v2/internal/command"
 	"github.com/decionis/agent-safe-pipeline/govern/v2/internal/host"
 	"github.com/decionis/agent-safe-pipeline/govern/v2/internal/intent"
@@ -78,6 +80,30 @@ type Config struct {
 	// Credentials is false when no key was configured: shadow then runs the
 	// command and records nothing; enforcement refuses.
 	Credentials bool
+	// ChangeFacts reads what the change request changes from the checkout
+	// (`gitgovern.change-facts/1` and its authorship) when the run is for one.
+	ChangeFacts bool
+	// BaseRef overrides the branch or commit the change is read against.
+	BaseRef string
+	// AgentAccounts are change-request author ids the workspace names as agents.
+	AgentAccounts []string
+	// AI asks Decionis for the unsigned summary of a BLOCK, an ESCALATE or a
+	// gated deploy or apply; off, nothing is asked and the facts stand alone.
+	AI bool
+	// Apply marks the run as a gated deploy or apply, whose ALLOW is summarized too.
+	Apply bool
+	// Context adds keys to the intent's context, such as context.infrastructure.
+	Context map[string]any
+	// ExpectedEffectDigest binds the grant to one effect, such as a plan file.
+	ExpectedEffectDigest string
+	// Infrastructure is the plan the report and the comment show.
+	Infrastructure *report.Infrastructure
+	// Recheck runs after the claim, immediately before the command; an error
+	// refuses the command and records the attempt as failed.
+	Recheck func() error
+	// Withhold names variables the gated command must not inherit, beyond
+	// command.Withheld: a runner token Govern itself authenticates with.
+	Withhold []string
 }
 
 // Dependencies are the run's collaborators; tests supply doubles.
@@ -98,9 +124,10 @@ type Result struct {
 }
 
 type run struct {
-	cfg  Config
-	deps Dependencies
-	rep  report.Report
+	cfg    Config
+	deps   Dependencies
+	rep    report.Report
+	change *facts.Read
 }
 
 // Run performs the step and returns its report and exit code. It does not exit
@@ -134,6 +161,7 @@ func Run(ctx context.Context, cfg Config, deps Dependencies) Result {
 	if cfg.Command != "" {
 		r.rep.Command = &report.Command{Line: cfg.Command}
 	}
+	r.rep.Infrastructure = cfg.Infrastructure
 	exit := r.execute(ctx)
 	r.rep.Exit = exit
 	r.publish(ctx)
@@ -148,10 +176,12 @@ func (r *run) execute(ctx context.Context) int {
 		h.Group("Decionis policy file", fmt.Sprintf("path=%s sha256=%s bytes=%d%s", source.Path, source.SHA256, source.Bytes, map[bool]string{true: " (referenced by hash; over the inline limit)", false: ""}[source.Truncated]))
 	}
 
-	// Shadow without a key: the gate is not configured yet and must stay inert.
+	// Without a key nothing is governed, and every surface says so: shadow
+	// still runs the command and never fails the step, but never quietly.
 	if !r.cfg.Credentials {
+		r.rep.Keyless = true
 		if r.cfg.Mode == authority.Shadow {
-			h.Notice("Decionis shadow — no DECIONIS_API_KEY and DECIONIS_TENANT_ID yet, so nothing is recorded; shadow never fails the step.")
+			h.Warning(report.NotGoverned + " (and DECIONIS_TENANT_ID): the step runs without a verdict and nothing is recorded. Add them to govern it.")
 			r.rep.Notes = append(r.rep.Notes, "Not configured: no key, so the authority was not asked.")
 			if r.cfg.Command != "" {
 				return r.runCommand(ctx, nil)
@@ -163,7 +193,13 @@ func (r *run) execute(ctx context.Context) int {
 		return 1
 	}
 
+	r.readChange(ctx)
 	captured, err := r.capture(source)
+	if err != nil && r.change != nil && strings.HasPrefix(err.Error(), "INTENT_TOO_LARGE") {
+		// The facts stay in the report and the comment; the intent goes without them.
+		r.rep.Notes = append(r.rep.Notes, "The change facts were too large for the intent and were left out of it.")
+		captured, err = r.captureWithout(source)
+	}
 	if err != nil {
 		h.Error("Decionis could not capture the intent: " + err.Error())
 		r.rep.Decision = report.Decision{Verdict: "BLOCK", ReasonCodes: []string{firstToken(err.Error())}, FailClosed: true}
@@ -265,6 +301,17 @@ func (r *run) enforce(ctx context.Context, captured intent.Captured) int {
 		return 1
 	}
 	r.rep.Command.Claimed = true
+	if r.cfg.Recheck != nil {
+		if err := r.cfg.Recheck(); err != nil {
+			code := firstToken(err.Error())
+			r.rep.Decision.ReasonCodes = append(r.rep.Decision.ReasonCodes, code)
+			r.rep.Command.Executed = false
+			h.Error("Decionis refused to run what changed after the decision: " + err.Error() + " The gated command was NOT run.")
+			finalization := r.deps.Authority.Finalize(ctx, claim, authority.Failed, authority.Evidence{"observer": "govern/" + r.deps.Version, "refused": code, "runner": r.deps.Host.Name()})
+			r.rep.Command.Outcome, r.rep.Command.Finalization = string(authority.Failed), string(finalization)
+			return 1
+		}
+	}
 	h.Notice(fmt.Sprintf("Decionis authorized execution — grant %s claimed for decision %s; running the gated command.", claim.GrantID, claim.DecisionID))
 	exit := r.runCommand(ctx, claim)
 	outcome := authority.Committed
@@ -328,7 +375,7 @@ func (r *run) runCommand(ctx context.Context, claim *authority.Claim) int {
 			env["DECIONIS_CLAIM_ATTESTATION"] = claim.Attestation
 		}
 	}
-	result := r.deps.Runner.Run(ctx, command.Spec{Shell: r.cfg.Shell, Line: r.cfg.Command, Env: env, Dir: r.cfg.Workspace, Stdout: r.deps.Stdout, Stderr: r.deps.Stderr})
+	result := r.deps.Runner.Run(ctx, command.Spec{Shell: r.cfg.Shell, Line: r.cfg.Command, Env: env, Withhold: r.cfg.Withhold, Dir: r.cfg.Workspace, Stdout: r.deps.Stdout, Stderr: r.deps.Stderr})
 	code := result.ExitCode
 	r.rep.Command.Executed = result.Started
 	r.rep.Command.ExitCode = &code
@@ -385,9 +432,21 @@ func (r *run) publish(ctx context.Context) {
 			if r.rep.Decision.PolicyVersion == "" {
 				r.rep.Decision.PolicyVersion = summary.PolicyVersion
 			}
+			r.rep.Decision.RuleID = summary.RuleID
 			h.Notice(fmt.Sprintf("Decision Dossier %s read back: %s, key %s, %d artifact(s), issuer tier %s.", summary.DossierID, orDash(summary.Algorithm), orDash(summary.KeyID), summary.Artifacts, orDash(summary.IssuerTier)))
 		}
 	}
+	if r.rep.Decision.Verdict == string(authority.Escalate) && !r.rep.Decision.FailClosed {
+		approval := &report.Approval{}
+		if r.cfg.Managed != nil {
+			approval.Approver, approval.Role = r.cfg.Managed.ApproverPrincipalID, r.cfg.Managed.ApproverRoleID
+		}
+		if r.rep.Intent != nil {
+			approval.By = r.rep.Intent.ExpiresAt
+		}
+		r.rep.Approval = approval
+	}
+	r.summarize(ctx)
 	if err := h.Outputs(r.rep.Outputs()); err != nil {
 		h.Warning("Decionis could not write the step outputs: " + err.Error())
 	}
@@ -410,6 +469,55 @@ func (r *run) publish(ctx context.Context) {
 	}
 }
 
+var fullSHA = regexp.MustCompile(`^[0-9a-f]{40}([0-9a-f]{24})?$`)
+
+// summarize asks for the unsigned summary of a BLOCK, an ESCALATE or a gated
+// deploy or apply. Whatever happens, the comment is complete without it.
+func (r *run) summarize(ctx context.Context) {
+	d := r.rep.Decision
+	if !r.cfg.AI || !r.cfg.Credentials || r.deps.Authority == nil || !d.Asked || d.FailClosed || d.DecisionID == "" {
+		return
+	}
+	gated := r.cfg.Apply || (r.cfg.Command != "" && (deployLike.MatchString(r.cfg.ActionType) || r.cfg.Environment != ""))
+	if d.Verdict != string(authority.Escalate) && d.Verdict != string(authority.Block) && !(d.Verdict == string(authority.Allow) && gated) {
+		return
+	}
+	request := authority.SummaryRequest{
+		DecisionID: d.DecisionID, Verdict: d.Verdict, Mode: map[bool]string{true: "shadow", false: "enforce"}[r.cfg.Mode == authority.Shadow],
+		Action: r.cfg.ActionType, ReasonCodes: d.ReasonCodes,
+	}
+	if sha := strings.ToLower(r.deps.Host.Facts().SHA); fullSHA.MatchString(sha) {
+		request.HeadSHA = &sha
+	}
+	if d.RuleID != "" {
+		rule := d.RuleID
+		request.RuleID = &rule
+	}
+	paths := []string{}
+	if r.rep.ChangeFacts != nil {
+		request.Facts, request.Authorship = r.rep.ChangeFacts, r.rep.Authorship
+	}
+	if r.change != nil {
+		for path := range r.change.Paths {
+			paths = append(paths, path)
+		}
+	}
+	if r.rep.Infrastructure != nil {
+		request.Infrastructure = r.rep.Infrastructure
+	}
+	got := r.deps.Authority.Summarize(ctx, r.cfg.TenantID, request, paths)
+	summary := &report.AISummary{Status: got.Status, Why: got.Why, Next: got.Next, Cached: got.Cached}
+	for _, flag := range got.Flags {
+		summary.Flags = append(summary.Flags, report.AIFlag{Kind: flag.Kind, Path: flag.Path, Line: flag.Line})
+	}
+	r.rep.AI = summary
+	if got.Status == authority.SummaryUnavailable {
+		r.deps.Host.Notice("Decionis summary unavailable; the verdict and the facts stand on their own.")
+	}
+}
+
+var deployLike = regexp.MustCompile(`(?i)deploy|apply`)
+
 func writeReport(path string, rep report.Report, stdout io.Writer) error {
 	if path == "-" {
 		_, err := fmt.Fprintln(stdout, rep.JSON())
@@ -425,11 +533,52 @@ func writeReport(path string, rep report.Report, stdout io.Writer) error {
 	return os.WriteFile(path, append(encoded, '\n'), 0o644)
 }
 
+// readChange reads the change request's facts from the checkout, when the run
+// is for one and the base it targets is known.
+func (r *run) readChange(ctx context.Context) {
+	f := r.deps.Host.Facts()
+	base := r.cfg.BaseRef
+	if base == "" && f.ChangeRequest != "" {
+		base = f.BaseRef
+	}
+	if !r.cfg.ChangeFacts || base == "" {
+		return
+	}
+	read := facts.FromGit(ctx, facts.Source{
+		Dir: r.cfg.Workspace, Base: base, Branch: f.HeadRef,
+		Author: facts.Author{ID: f.ChangeAuthor, Bot: f.ChangeAuthorBot, App: f.ChangeVia}, AgentAccounts: r.cfg.AgentAccounts,
+	})
+	r.change = &read
+	r.rep.ChangeFacts = &read.Facts
+	r.rep.Authorship = &read.Authorship
+	if !read.Facts.DiffComplete && read.Base == "" {
+		r.deps.Host.Notice("Decionis could not read what the change changes: the checkout does not hold " + base + ". Fetch the full history (fetch-depth: 0) for the facts.")
+	}
+}
+
+func (r *run) captureWithout(source *policy.Source) (intent.Captured, error) {
+	change := r.change
+	r.change = nil
+	defer func() { r.change = change }()
+	return r.capture(source)
+}
+
 // capture builds the intent from the run's facts and the configuration.
 func (r *run) capture(source *policy.Source) (intent.Captured, error) {
 	facts := r.deps.Host.Facts()
 	context := facts.Context()
-	context["govern"] = map[string]any{"version": r.deps.Version}
+	governContext := map[string]any{"version": r.deps.Version}
+	if r.change != nil {
+		// Inside the hashed intent: what the change changes and who wrote it,
+		// as the runner's checkout says. Decionis reads them as policy facts
+		// under context.govern; the dossier keeps them.
+		governContext["change_facts"] = r.change.Facts
+		governContext["authorship"] = r.change.Authorship
+	}
+	context["govern"] = governContext
+	for key, value := range r.cfg.Context {
+		context[key] = value
+	}
 	if source != nil {
 		context["decionis_policy"] = source.Context()
 	}
@@ -497,13 +646,14 @@ func (r *run) capture(source *policy.Source) (intent.Captured, error) {
 	return intent.Capture(
 		intent.Proposal{ActionType: r.cfg.ActionType, Resource: resource, Parameters: r.cfg.Parameters},
 		intent.Trusted{
-			TenantID:         r.cfg.TenantID,
-			Actor:            intent.Actor{ID: actorID, Type: actorType, Runtime: "govern/" + r.deps.Version},
-			DownstreamTarget: target,
-			Context:          context,
-			IdempotencyKey:   key,
-			TTL:              r.cfg.IntentTTL,
-			Now:              r.deps.Now,
+			TenantID:             r.cfg.TenantID,
+			Actor:                intent.Actor{ID: actorID, Type: actorType, Runtime: "govern/" + r.deps.Version},
+			DownstreamTarget:     target,
+			Context:              context,
+			IdempotencyKey:       key,
+			ExpectedEffectDigest: r.cfg.ExpectedEffectDigest,
+			TTL:                  r.cfg.IntentTTL,
+			Now:                  r.deps.Now,
 		},
 	)
 }

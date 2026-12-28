@@ -25,10 +25,12 @@ import (
 	"github.com/decionis/agent-safe-pipeline/govern/v2/internal/command"
 	"github.com/decionis/agent-safe-pipeline/govern/v2/internal/gate"
 	"github.com/decionis/agent-safe-pipeline/govern/v2/internal/host"
+	"github.com/decionis/agent-safe-pipeline/govern/v2/internal/host/azurepipelines"
 	"github.com/decionis/agent-safe-pipeline/govern/v2/internal/host/generic"
 	"github.com/decionis/agent-safe-pipeline/govern/v2/internal/host/github"
 	"github.com/decionis/agent-safe-pipeline/govern/v2/internal/host/gitlab"
 	"github.com/decionis/agent-safe-pipeline/govern/v2/internal/host/jenkins"
+	"github.com/decionis/agent-safe-pipeline/govern/v2/internal/report"
 	"github.com/decionis/agent-safe-pipeline/govern/v2/internal/scaffold"
 )
 
@@ -82,6 +84,8 @@ func Main(ctx context.Context, p Process) int {
 		return ExitOK
 	case "run":
 		return runCommand(ctx, p, p.Args[1:])
+	case "terraform":
+		return terraformCommand(ctx, p, p.Args[1:])
 	case "init":
 		return initCommand(p, p.Args[1:])
 	}
@@ -93,6 +97,7 @@ const usage = `govern — one verdict before a workflow step runs, with a signed
 
 Usage:
   govern run [flags] [-- command [args...]]
+  govern terraform [flags] <tfplan> [-- terraform apply options]
   govern init [flags]
   govern version
 
@@ -100,12 +105,19 @@ The gated command runs only on an ALLOW whose grant this process claimed
 (enforcement), or runs at once while the verdict is recorded beside it
 (shadow). Without a command, the step's exit code follows --fail-on.
 
-govern init writes a repository's starter files and nothing else: a
-shadow-mode workflow for its runner (GitHub Actions, GitLab CI or Jenkins,
-detected from the tree) and DECIONIS_POLICY.md at its root. It never
-overwrites a file unless told to, and never touches git.
-  --host github|gitlab|jenkins  the runner; detected otherwise
-  --mode shadow|enforce         default shadow
+govern terraform decides on a saved plan and applies exactly that plan: what
+it changes travels in the intent (never an attribute value), the plan file's
+SHA-256 is the effect the grant binds, and a plan that changed after the
+decision is refused. govern terraform --help lists its flags.
+
+govern init writes a repository's starter files and nothing else: an
+enforcing workflow for its runner (GitHub Actions, GitLab CI, Azure Pipelines
+or Jenkins, detected from the tree), with shadow named beside it as the way to
+watch first, and DECIONIS_POLICY.md at its root. It never overwrites a file
+unless told to, and never touches git.
+  --host github|gitlab|azure|jenkins
+                                the runner; detected otherwise
+  --mode enforce|shadow         default enforce
   --action <type>               the starter step's action type; default workflow.step
   --branch <name>               the default branch a GitHub workflow's push trigger names; detected otherwise
   --dir <path>                  the repository root; default .
@@ -124,6 +136,11 @@ Flags (each also reads a variable; flags win):
                                 GOVERN_RISK            the change's risk, as the workflow states it
   --no-change-record            GOVERN_CHANGE_RECORD=false
                                                        send no change subject (GitHub Actions sends one)
+  --base <branch|commit>        GOVERN_BASE            what the change is read against; default: the
+                                                       change request's target branch
+  --no-change-facts             GOVERN_CHANGE_FACTS=false
+                                                       read no change facts from the checkout
+  —                             GOVERN_AGENT_ACCOUNTS  change-request authors to count as agents, comma separated
   --run <line>                  GOVERN_RUN             the command as one shell line (or use --)
   --shell bash|sh|pwsh|powershell|cmd
                                 GOVERN_SHELL           default bash; powershell on Windows. The arguments
@@ -135,10 +152,13 @@ Flags (each also reads a variable; flags win):
   --approver-role <ROLE>        GOVERN_APPROVER_ROLE   or which role does
   --policy-file <path>          GOVERN_POLICY_FILE     default DECIONIS_POLICY.md; "" disables
   --workspace <dir>             GOVERN_WORKSPACE       default: the runner's checkout, else .
-  --comment                     GOVERN_COMMENT=true    post the verdict on the change request
+  --comment                     GOVERN_COMMENT=true    post the verdict on the change request (an Azure
+                                                       Repos thread needs SYSTEM_ACCESSTOKEN or GOVERN_AZURE_TOKEN)
   --no-attribution              GOVERN_ATTRIBUTION=false
+  --ai on|off                   GOVERN_AI              default on: ask Decionis for the unsigned summary of a
+                                                       BLOCK, an ESCALATE or a gated deploy (facts and paths, no code)
   --report <path|->             GOVERN_REPORT          write the JSON record
-  --host github|gitlab|jenkins|generic
+  --host github|gitlab|azure|jenkins|generic
                                 GOVERN_HOST            default: detected
   --tenant <uuid>               DECIONIS_TENANT_ID     the workspace the key belongs to
   --api-url <url>               DECIONIS_API_URL       default https://api.decionis.com
@@ -178,6 +198,8 @@ type settings struct {
 	flags map[string]*stringFlag
 	bools map[string]*boolFlag
 	env   host.Environment
+	// terraform is `govern terraform`: the command is terraform apply, never GOVERN_RUN.
+	terraform bool
 }
 
 // value is the flag when given, else the first variable that is set.
@@ -211,28 +233,45 @@ func (s settings) boolean(name string, fallback bool, variables ...string) (bool
 	return fallback, nil
 }
 
-func runCommand(ctx context.Context, p Process, args []string) int {
-	fs := flag.NewFlagSet("govern run", flag.ContinueOnError)
+var (
+	runStrings = []string{"mode", "action", "resource", "payload", "environment", "service", "risk", "run", "shell", "fail-on", "escalation", "approver", "approver-role", "policy-file", "workspace", "report", "host", "tenant", "api-url", "timeout", "intent-ttl", "actor-id", "actor-type", "base", "ai"}
+	runBools   = []string{"comment", "no-attribution", "no-change-record", "no-change-facts", "allow-insecure-loopback"}
+)
+
+func parse(p Process, name string, args []string, strs, bools []string) (settings, []string, error) {
+	fs := flag.NewFlagSet(name, flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	s := settings{flags: map[string]*stringFlag{}, bools: map[string]*boolFlag{}, env: p.Env}
-	for _, name := range []string{"mode", "action", "resource", "payload", "environment", "service", "risk", "run", "shell", "fail-on", "escalation", "approver", "approver-role", "policy-file", "workspace", "report", "host", "tenant", "api-url", "timeout", "intent-ttl", "actor-id", "actor-type"} {
+	for _, name := range strs {
 		f := &stringFlag{}
 		s.flags[name] = f
 		fs.Var(f, name, "")
 	}
-	for _, name := range []string{"comment", "no-attribution", "no-change-record", "allow-insecure-loopback"} {
+	for _, name := range bools {
 		b := &boolFlag{}
 		s.bools[name] = b
 		fs.Var(b, name, "")
 	}
 	if err := fs.Parse(args); err != nil {
-		return usageError(p, err.Error())
+		return s, nil, err
 	}
-	cfg, hostName, err := configure(s, fs.Args(), p)
+	return s, fs.Args(), nil
+}
+
+func runCommand(ctx context.Context, p Process, args []string) int {
+	s, rest, err := parse(p, "govern run", args, runStrings, runBools)
 	if err != nil {
 		return usageError(p, err.Error())
 	}
-	h := selectHost(hostName, p)
+	cfg, hostName, err := configure(s, rest, p)
+	if err != nil {
+		return usageError(p, err.Error())
+	}
+	return govern(ctx, p, s, cfg, selectHost(hostName, p))
+}
+
+// govern runs one configured step: the key, the authority, the gate.
+func govern(ctx context.Context, p Process, s settings, cfg gate.Config, h host.Host) int {
 	apiKey, err := readKey(p.Env)
 	if err != nil {
 		return usageError(p, err.Error())
@@ -242,7 +281,10 @@ func runCommand(ctx context.Context, p Process, args []string) int {
 		return usageError(p, "DECIONIS_TENANT_ID (or --tenant) names the workspace the key belongs to; it is required beside the key")
 	}
 	if cfg.Mode == authority.Enforcement && !cfg.Credentials {
-		h.Error("Decionis enforcement needs DECIONIS_API_KEY and DECIONIS_TENANT_ID; shadow runs without them and records nothing.")
+		h.Error("Decionis enforcement needs DECIONIS_API_KEY and DECIONIS_TENANT_ID; the gated step did not run. Shadow runs without them and records nothing.")
+		if err := h.Summary(report.NotGovernedLine(string(authority.Enforcement))); err != nil {
+			h.Warning("Decionis could not write the run summary: " + err.Error())
+		}
 		return 1
 	}
 	deps := gate.Dependencies{Host: h, Version: p.Version, Stdout: p.Stdout, Stderr: p.Stderr, Now: p.Now}
@@ -260,6 +302,7 @@ func runCommand(ctx context.Context, p Process, args []string) int {
 			APIKey:                func() string { return apiKey },
 			Timeout:               cfg.Timeout,
 			UserAgent:             userAgent(p.Version, h),
+			Headers:               map[string]string{SourceHeader: Source},
 			AllowInsecureLoopback: allowLoopback,
 			HTTPClient:            p.HTTPClient,
 			Now:                   p.Now,
@@ -277,14 +320,25 @@ func usageError(p Process, message string) int {
 	return ExitUsage
 }
 
-// userAgent is what every hosted call carries: the product and version, where
-// it runs, and the repository when the runner names one the header can carry.
+// Source is the ledger source every Govern request names, in SourceHeader.
+const (
+	Source       = "govern"
+	SourceHeader = "x-decionis-source"
+)
+
+// userAgent is what every hosted call carries: `decionis-govern/<version>
+// (<host>)`, then the entries Decionis already reads (the example, the
+// surface and the repository when the runner names one the header can carry).
 func userAgent(version string, h host.Host) string {
-	comment := []string{"example=govern@" + version, "surface=" + h.Name()}
+	name := h.Name()
+	if name == host.Generic {
+		name = "generic"
+	}
+	comment := []string{name, "example=govern@" + version, "surface=" + h.Name()}
 	if repo := h.Facts().Repository; uaToken.MatchString(repo) {
 		comment = append(comment, "repo="+repo)
 	}
-	return "govern/" + version + " (" + strings.Join(comment, "; ") + ")"
+	return "decionis-govern/" + version + " (" + strings.Join(comment, "; ") + ")"
 }
 
 func selectHost(name string, p Process) host.Host {
@@ -292,11 +346,13 @@ func selectHost(name string, p Process) host.Host {
 	case host.GitHub, "github":
 		return github.New(p.Env, p.Stdout, p.HTTPClient)
 	case host.GitLab, "gitlab":
-		return gitlab.New(p.Env, p.Stdout, p.HTTPClient)
+		return gitlab.New(p.Env, p.Stdout, p.HTTPClient).WithStderr(p.Stderr)
+	case host.AzurePipelines, "azure":
+		return azurepipelines.New(p.Env, p.Stdout, p.HTTPClient)
 	case host.Jenkins:
-		return jenkins.New(p.Env, p.Stdout)
+		return jenkins.New(p.Env, p.Stdout).WithStderr(p.Stderr)
 	}
-	return generic.New(p.Env, p.Stdout)
+	return generic.New(p.Env, p.Stdout).WithStderr(p.Stderr)
 }
 
 func configure(s settings, rest []string, p Process) (gate.Config, string, error) {
@@ -342,7 +398,10 @@ func configure(s settings, rest []string, p Process) (gate.Config, string, error
 		}
 		cfg.Shell = shell
 	}
-	line := s.value("run", "GOVERN_RUN")
+	line := ""
+	if !s.terraform {
+		line = s.value("run", "GOVERN_RUN")
+	}
 	if len(rest) > 0 {
 		if line != "" {
 			return cfg, "", errors.New("give the command either as --run or after --, not both")
@@ -392,6 +451,14 @@ func configure(s settings, rest []string, p Process) (gate.Config, string, error
 		return cfg, "", err
 	}
 	cfg.Comment = comment
+	switch ai := strings.ToLower(strings.TrimSpace(s.value("ai", "GOVERN_AI"))); ai {
+	case "", "on", "true":
+		cfg.AI = true
+	case "off", "false":
+		cfg.AI = false
+	default:
+		return cfg, "", fmt.Errorf("--ai must be on or off, not %q", ai)
+	}
 	if b, ok := s.bools["no-attribution"]; ok && b.set {
 		cfg.Attribution = !b.value
 	} else {
@@ -423,15 +490,36 @@ func configure(s settings, rest []string, p Process) (gate.Config, string, error
 		}
 		cfg.IntentTTL = d
 	}
+	if b, ok := s.bools["no-change-facts"]; ok && b.set {
+		cfg.ChangeFacts = !b.value
+	} else {
+		read, err := s.boolean("no-change-facts", true, "GOVERN_CHANGE_FACTS")
+		if err != nil {
+			return cfg, "", err
+		}
+		cfg.ChangeFacts = read
+	}
+	cfg.BaseRef = strings.TrimSpace(s.value("base", "GOVERN_BASE"))
+	for _, id := range strings.Split(s.env("GOVERN_AGENT_ACCOUNTS"), ",") {
+		if id = strings.TrimSpace(id); id != "" {
+			cfg.AgentAccounts = append(cfg.AgentAccounts, id)
+		}
+	}
 	cfg.ActorID = strings.TrimSpace(s.value("actor-id", "GOVERN_ACTOR_ID"))
 	cfg.ActorType = strings.TrimSpace(s.value("actor-type", "GOVERN_ACTOR_TYPE"))
 	hostName := strings.ToLower(s.value("host", "GOVERN_HOST"))
 	switch hostName {
 	case "":
 		hostName = host.Detect(p.Env)
-	case host.GitHub, "github", host.GitLab, "gitlab", host.Jenkins, host.Generic, "generic":
+	case host.GitHub, "github", host.GitLab, "gitlab", host.AzurePipelines, "azure", host.Jenkins, host.Generic, "generic":
 	default:
-		return cfg, "", errors.New("--host must be github, gitlab, jenkins or generic")
+		return cfg, "", errors.New("--host must be github, gitlab, azure, jenkins or generic")
+	}
+	if (hostName == host.AzurePipelines || hostName == "azure") && cfg.Comment &&
+		strings.TrimSpace(s.env("GOVERN_AZURE_TOKEN")) == "" && strings.TrimSpace(s.env("SYSTEM_ACCESSTOKEN")) != "" {
+		// The job token was mapped for Govern's pull request thread; the gated
+		// command does not inherit it.
+		cfg.Withhold = append(cfg.Withhold, "SYSTEM_ACCESSTOKEN")
 	}
 	return cfg, hostName, nil
 }
@@ -503,14 +591,22 @@ func readKey(env host.Environment) (string, error) {
 // a request the authority cannot even read (the v1 action learnt this from
 // its users).
 func sanitizeCredential(value string) string {
-	return strings.Trim(value, " \t\r\n\"'\u201c\u201d\u2018\u2019")
+	trimmed := strings.Trim(value, " \t\r\n\"'\u201c\u201d\u2018\u2019")
+	if unexpandedMacro.MatchString(trimmed) {
+		// Azure Pipelines leaves `$(NAME)` as written when no variable has the
+		// name: a secret that was never added, not a credential.
+		return ""
+	}
+	return trimmed
 }
+
+var unexpandedMacro = regexp.MustCompile(`^\$\([\w.]+\)$`)
 
 func initCommand(p Process, args []string) int {
 	fs := flag.NewFlagSet("govern init", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	host := fs.String("host", "", "")
-	mode := fs.String("mode", "shadow", "")
+	mode := fs.String("mode", "enforce", "")
 	action := fs.String("action", "workflow.step", "")
 	branch := fs.String("branch", "", "")
 	dir := fs.String("dir", ".", "")

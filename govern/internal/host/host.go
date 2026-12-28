@@ -2,8 +2,9 @@
 // in. A host says what the runner knows about the run (the facts the intent's
 // context carries), where outputs go so a later step can read them, where a
 // summary and a change-request comment go when the runner has such surfaces,
-// and how a line is logged. GitHub Actions, GitLab CI and Jenkins are known;
-// any other runner is the generic host, which reads GOVERN_* variables.
+// and how a line is logged. GitHub Actions, GitLab CI, Azure Pipelines and
+// Jenkins are known; any other runner is the generic host, which reads
+// GOVERN_* variables.
 package host
 
 import (
@@ -39,6 +40,17 @@ type Facts struct {
 	Environment   string
 	WorkflowRef   string
 	ChangeRequest string
+	// BaseRef is the branch or commit the change request targets, and HeadRef
+	// its source branch, when the run is for one; the change facts are the
+	// diff between the two.
+	BaseRef string
+	HeadRef string
+	// ChangeAuthor is the change request's author as the platform names it,
+	// ChangeAuthorBot whether the platform says it is an app or bot, and
+	// ChangeVia the app that acted for it, when the platform says so.
+	ChangeAuthor    string
+	ChangeAuthorBot bool
+	ChangeVia       string
 }
 
 // Context is the facts as the intent's context carries them: snake_case keys,
@@ -74,7 +86,7 @@ type Output struct {
 
 // Host is one workflow runner.
 type Host interface {
-	// Name is the runner's token: github_actions, gitlab_ci, jenkins or ci.
+	// Name is the runner's token: github_actions, gitlab_ci, azure_pipelines, jenkins or ci.
 	Name() string
 	Facts() Facts
 	// Outputs publishes the values where the runner's later steps read them.
@@ -105,8 +117,10 @@ var outputName = regexp.MustCompile(`^[a-z][a-z0-9-]{0,63}$`)
 // ValidOutputName is the shape every output name has, whichever runner.
 func ValidOutputName(name string) bool { return outputName.MatchString(name) }
 
-// Plain logs lines with a prefix and no runner syntax.
-type Plain struct{ Out io.Writer }
+// Plain logs lines with a prefix and no runner syntax: notices and groups to
+// Out, warnings and errors to Err when it is set, so a runner that has no
+// annotations of its own still shows them apart.
+type Plain struct{ Out, Err io.Writer }
 
 func (p Plain) writer() io.Writer {
 	if p.Out == nil {
@@ -115,17 +129,24 @@ func (p Plain) writer() io.Writer {
 	return p.Out
 }
 
+func (p Plain) errWriter() io.Writer {
+	if p.Err == nil {
+		return p.writer()
+	}
+	return p.Err
+}
+
 // Notice writes an informational line.
 func (p Plain) Notice(message string) { fmt.Fprintf(p.writer(), "govern: %s\n", oneLine(message)) }
 
 // Warning writes a warning line.
 func (p Plain) Warning(message string) {
-	fmt.Fprintf(p.writer(), "govern: warning: %s\n", oneLine(message))
+	fmt.Fprintf(p.errWriter(), "govern: warning: %s\n", oneLine(message))
 }
 
 // Error writes an error line.
 func (p Plain) Error(message string) {
-	fmt.Fprintf(p.writer(), "govern: error: %s\n", oneLine(message))
+	fmt.Fprintf(p.errWriter(), "govern: error: %s\n", oneLine(message))
 }
 
 // Group writes a titled block.
@@ -199,20 +220,24 @@ type Selection string
 
 // Known runner names.
 const (
-	GitHub  = "github_actions"
-	GitLab  = "gitlab_ci"
-	Jenkins = "jenkins"
-	Generic = "ci"
+	GitHub         = "github_actions"
+	GitLab         = "gitlab_ci"
+	AzurePipelines = "azure_pipelines"
+	Jenkins        = "jenkins"
+	Generic        = "ci"
 )
 
 // Detect reads the runner from its own variables: GITHUB_ACTIONS, GITLAB_CI,
-// JENKINS_URL with BUILD_NUMBER; anything else is the generic host.
+// TF_BUILD (Azure Pipelines sets it to True), JENKINS_URL with BUILD_NUMBER;
+// anything else is the generic host.
 func Detect(env Environment) string {
 	switch {
 	case env("GITHUB_ACTIONS") == "true":
 		return GitHub
 	case env("GITLAB_CI") == "true":
 		return GitLab
+	case strings.EqualFold(strings.TrimSpace(env("TF_BUILD")), "true"):
+		return AzurePipelines
 	case env("JENKINS_URL") != "" && env("BUILD_NUMBER") != "":
 		return Jenkins
 	}
