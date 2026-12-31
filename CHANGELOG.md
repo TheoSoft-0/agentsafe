@@ -23,6 +23,12 @@ Each entry names what an adopter can rely on and what they must do, if anything.
 - Repository: what only a Decionis workspace or licence uses is in `packages/agentsafe/src/decionis`,
   a lint rule keeps the rest from importing it, and CI runs the built command line on a policy of its
   own with no route to any other host. Nothing to do.
+- Runtime: `subject.taskClaims: true` reads `task_basis`, `txn` and `task_iat` from a verified
+  subject token and states `session.task_basis`, `session.task_txn`, `session.task_iat` and
+  `session.task_age_seconds`, so a policy can refuse an old task whose token is new. Off by default,
+  and experimental: it follows an individual Internet-Draft, draft-cadena-oauth-task-basis-02, and
+  can change with it. HTTP calls only.
+  [How old the task is](./docs/gateway/subject-sessions.md#how-old-the-task-is).
 
 ## Library 1.9.0, runtime 1.9.0 — 2026-12-31
 
