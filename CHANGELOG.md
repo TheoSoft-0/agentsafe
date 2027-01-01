@@ -3,6 +3,33 @@
 Releases of `@decionis/agent-safe-pipeline` (the library) and `@decionis/agentsafe` (the runtime).
 Each entry names what an adopter can rely on and what they must do, if anything.
 
+## Unreleased
+
+- Runtime, preview: [Microsoft Entra](./docs/gateway/entra.md). `provider: entra` on an identity issuer reads
+  Entra's tokens by Entra's rules: the application, the person by object id, and a life of over an hour.
+  `grant: on_behalf_of` gets your API a token for the person an agent acts for. Needs `version: 2`. Run
+  against a live tenant for applications and people, and not yet for Entra agent identities. Nothing to do.
+- Runtime, fix: a self-hosted gateway takes up a replaced secret file without a restart, as its guide said it
+  did. Before, only a hosted gateway did, and the others went on sending the old credential. A replacement
+  that cannot be sent is refused, and the old value stays. **What to do:** if you replaced a credential
+  file and did not restart the gateway, restart it now or upgrade. If you delete secret files after start,
+  expect a `SECRET_RELOAD_REFUSED` line every 30 seconds.
+  [Replacing a secret](./docs/gateway/configuration.md#replacing-a-secret).
+- Runtime, preview: `agentsafe intercept` can present each governed host its own credential. With
+  `intercept.hosts` in `agentsafe.yaml`, each host has an `upstreamCredential` or a short-lived
+  `upstreamToken`, and a `gatewayToken`, sent to that host alone and over TLS alone.
+  `gateway.upstreamToken` also works with `intercept` when it governs one host. Needs `version: 2`. Off unless
+  configured. Nothing to do.
+  [A credential for each host](./docs/gateway/transparent-interception.md#a-credential-for-each-host).
+- Runtime: each host `agentsafe intercept` governs keeps its holds and evidence in `https/<host>` or
+  `http/<host>`, under the directories you set. Before, several hosts wrote one `evidence.jsonl`, which then did
+  not verify. **What to do:** let waiting holds finish before you upgrade, and read evidence from the new
+  place. Afterwards, delete the `*.hold` files and the `attempts` directory left directly in `holds.dir`: nothing
+  reads or cleans them up, and they hold encrypted requests. [Holds and evidence](./docs/gateway/transparent-interception.md#holds-and-evidence).
+- Runtime: `agentsafe intercept` runs one gateway for a host and protocol even when first connections arrive
+  together. A host's secret that cannot be read, and a name that is not a plain host name, such as `0x7f.1`,
+  are refusals to start. Nothing to do.
+
 ## Library 1.10.1, runtime 1.10.1 — 2027-01-01
 
 A security release. **Upgrade if gateways for different upstreams share `holds.dir`**, as the hosts of one

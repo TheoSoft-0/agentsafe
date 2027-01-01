@@ -204,6 +204,7 @@ import {
   type SessionRefusal,
   type SubjectSession,
 } from "./SubjectSessions.js";
+import { ENTRA_MAX_TOKEN_AGE_SECONDS } from "../identity/EntraTokens.js";
 import { WorkloadJwtVerifier } from "../identity/WorkloadJwtVerifier.js";
 import { enforcementSwitch, ShadowLedger, type ShadowSummary } from "./ShadowLedger.js";
 import {
@@ -1473,6 +1474,11 @@ export class Gateway {
       },
       color: process.stdout.isTTY === true && env["NO_COLOR"] === undefined,
     };
+    const sendable = (value: Buffer): boolean => Upstream.isHeaderValue(value.toString("utf8"));
+    const signsFor =
+      (token: OAuthTokenConfig | null | undefined) =>
+      (value: Buffer): boolean =>
+        token == null || OAuthTokenSource.accepts(token, value);
     let store: SecretStore | null = dependencies.secrets ?? null;
     const emitter = new LineEmitter(
       { stdout: io.stdout, stderr: io.stderr },
@@ -1553,10 +1559,20 @@ export class Gateway {
         events: security,
         production: config.production,
         enforcePermissions: config.production,
-        // A hosted gateway lives as long as its host, and its tenant's
-        // workspace key is rotated under it, in a mounted Secret: it watches
-        // the file, so a rotation takes effect without a rebuild or a restart.
-        watch: config.hosted,
+        // A secret is rotated under a running gateway, in a mounted file: it
+        // watches the file, so a replaced credential stops being sent without
+        // a restart. One that could not travel as a header, or sign, is
+        // refused, and the gateway goes on with the one it has.
+        watch: true,
+        accepts: {
+          DECIONIS_API_KEY: sendable,
+          DOWNSTREAM_CREDENTIAL: sendable,
+          [GATEWAY_TOKEN_SECRET]: sendable,
+          [MCP_UPSTREAM_CREDENTIAL_SECRET]: sendable,
+          [UPSTREAM_CLIENT_KEY_SECRET]: signsFor(config.upstream.token),
+          [MCP_UPSTREAM_CLIENT_KEY_SECRET]: signsFor(config.mcp?.token),
+        },
+        readOnce: [MCP_SESSION_KEY_SECRET, ACCEPTANCE_KEY_SECRET],
       });
     }
     const secrets = store;
@@ -1874,11 +1890,14 @@ export class Gateway {
         agentClaim: issuer.agentClaim,
         agentToken: issuer.agentToken,
         clientClaim: issuer.clientClaim,
+        provider: issuer.provider,
+        audience: issuer.audience,
         verifier: await Gateway.issuerKeys(
           issuer,
           `identity.issuers[${String(index)}]`,
           dependencies.agentJwksFetch,
           security,
+          issuer.provider === "entra" ? ENTRA_MAX_TOKEN_AGE_SECONDS : MAX_SUBJECT_TOKEN_AGE_SECONDS,
         ),
       })),
     );
@@ -2143,6 +2162,7 @@ export class Gateway {
     setting: string,
     transport: FetchLike | undefined,
     security: SecurityEvents,
+    maxTokenAgeSeconds: number = MAX_SUBJECT_TOKEN_AGE_SECONDS,
   ): Promise<WorkloadJwtVerifier> {
     const egress =
       subject.jwksUrl === null
@@ -2183,7 +2203,7 @@ export class Gateway {
       audiences: [subject.audience],
       keys: WorkloadJwtVerifier.parseJwks(text ?? ""),
       clockToleranceSeconds: 60,
-      maxTokenAgeSeconds: MAX_SUBJECT_TOKEN_AGE_SECONDS,
+      maxTokenAgeSeconds,
       ...(refresh === undefined ? {} : { refresh }),
     });
   }
@@ -2266,7 +2286,10 @@ export class Gateway {
     const oauth = this.config.mcp?.oauth;
     if (
       oauth != null &&
-      !(this.config.identity?.issuers ?? []).some(({ audience }) => audience === oauth.resource)
+      !(this.config.identity?.issuers ?? []).some(
+        // Entra's aud is the gateway's client id, whatever address a client asks for.
+        ({ audience, provider }) => audience === oauth.resource || provider === "entra",
+      )
     ) {
       this.report({
         event: "NOTE",

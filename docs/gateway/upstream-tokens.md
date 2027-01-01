@@ -54,23 +54,25 @@ is sent, so for the HTTP upstream the gateway refuses to start with it:
 - in enforcement on your own policy, where an operator approves a hold with no agent present;
 - with an API profile, whose targets the gateway reads as itself.
 
-Use `client_credentials` there. Neither grant works with `agentsafe intercept` in this release.
+Use `client_credentials` there. With `agentsafe intercept`, give [each host its own token](./transparent-interception.md#a-credential-for-each-host).
 
-**Microsoft Entra:** exchange does not work with it, because its on-behalf-of flow is not RFC 8693.
-`client_credentials` has not been tried with it yet.
+**Microsoft Entra:** `token_exchange` does not work with it. Use `grant: on_behalf_of`, its own flow for an agent
+acting for a person, under the same limits ([Microsoft Entra](./entra.md#tokens-for-your-api)). Both it and
+`client_credentials` were run against a live tenant on 1 January 2027.
 
 ## When there is no token
 
 Nothing is sent. The answer is `502` with `agentsafe-execution: NOT_FORWARDED` and one of:
 
-| Code                         | Means                                                                  |
-| ---------------------------- | ---------------------------------------------------------------------- |
-| `UPSTREAM_TOKEN_REFUSED`     | the token server did not answer `200`                                  |
-| `UPSTREAM_TOKEN_UNREACHABLE` | it could not be reached, or did not answer in time                     |
-| `UPSTREAM_TOKEN_INVALID`     | its answer was not a bearer token, or came after the token had expired |
-| `UPSTREAM_TOKEN_NEEDS_AGENT` | an exchange with no agent's token to exchange                          |
-| `UPSTREAM_TOKEN_KEY_INVALID` | the key file changed to one that cannot sign                           |
-| `GRANT_EXPIRED`              | the permission ran out while the token server answered                 |
+| Code                          | Means                                                                  |
+| ----------------------------- | ---------------------------------------------------------------------- |
+| `UPSTREAM_TOKEN_REFUSED`      | the token server did not answer `200`                                  |
+| `UPSTREAM_TOKEN_UNREACHABLE`  | it could not be reached, or did not answer in time                     |
+| `UPSTREAM_TOKEN_INVALID`      | its answer was not a bearer token, or came after the token had expired |
+| `UPSTREAM_TOKEN_NEEDS_AGENT`  | an exchange with no agent's token to exchange                          |
+| `UPSTREAM_TOKEN_NEEDS_PERSON` | `on_behalf_of` with a token that is not a person's                     |
+| `UPSTREAM_TOKEN_KEY_INVALID`  | the key file changed to one that cannot sign                           |
+| `GRANT_EXPIRED`               | the permission ran out while the token server answered                 |
 
 The token server must be `https`, and the gateway follows no redirect from it.
 

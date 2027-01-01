@@ -1821,6 +1821,12 @@
       "containsCustomerData": false
     },
     {
+      "path": "packages/agentsafe/test/gateway/CredentialRotation.test.ts",
+      "family": "Unit-test fixture",
+      "source": "synthetic",
+      "containsCustomerData": false
+    },
+    {
       "path": "packages/agentsafe/test/gateway/Activation.test.ts",
       "family": "Unit-test fixture",
       "source": "synthetic",
@@ -2110,6 +2116,12 @@
     },
     {
       "path": "packages/agentsafe/test/http/InterceptGovernor.test.ts",
+      "family": "Unit-test fixture",
+      "source": "synthetic",
+      "containsCustomerData": false
+    },
+    {
+      "path": "packages/agentsafe/test/http/InterceptHostCredentials.test.ts",
       "family": "Unit-test fixture",
       "source": "synthetic",
       "containsCustomerData": false
@@ -3358,6 +3370,12 @@
     },
     {
       "path": "packages/agentsafe/test/gateway/GatewayConfigVersion.test.ts",
+      "family": "Unit-test fixture",
+      "source": "synthetic",
+      "containsCustomerData": false
+    },
+    {
+      "path": "packages/agentsafe/test/gateway/EntraGateway.test.ts",
       "family": "Unit-test fixture",
       "source": "synthetic",
       "containsCustomerData": false

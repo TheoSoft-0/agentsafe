@@ -4,7 +4,12 @@ import {
   TOKEN_GRANTS,
   type OAuthTokenConfig,
 } from "../credential/OAuthTokenSource.js";
-import { AGENT_TOKEN_HEADER } from "../identity/AgentIdentity.js";
+import {
+  AGENT_TOKEN_HEADER,
+  IDENTITY_PROVIDERS,
+  type IdentityProvider,
+} from "../identity/AgentIdentity.js";
+import { entraKeysUrl, isEntraScope, isEntraTokenUrl } from "../identity/EntraTokens.js";
 import { ApiProfiles } from "@decionis/agent-safe-pipeline";
 import { isAbsolute } from "node:path";
 import { z } from "zod";
@@ -543,6 +548,7 @@ export interface AgentIssuerConfig {
   readonly agentClaim: string;
   readonly agentToken: { readonly claim: string; readonly value: string } | null;
   readonly clientClaim: string | null;
+  readonly provider: IdentityProvider | null;
 }
 
 export interface AgentIdentityConfig {
@@ -652,6 +658,26 @@ const PresenceSchema = z.strictObject({
     .optional(),
 });
 
+/** A header and the file holding its value, which the gateway presents to its upstream. */
+const UpstreamCredentialSchema = z.strictObject({
+  header: z.string().trim().min(1).max(64),
+  file: z.string().trim().min(1).max(500),
+});
+const GatewayTokenSchema = z.strictObject({ file: z.string().trim().min(1).max(500) });
+
+/** What `agentsafe intercept` presents to one governed host, and to no other. */
+const InterceptHostSchema = z
+  .strictObject({
+    upstreamCredential: UpstreamCredentialSchema.optional(),
+    upstreamToken: UpstreamTokenSchema.optional(),
+    gatewayToken: GatewayTokenSchema.optional(),
+  })
+  .refine(
+    (host) => Object.values(host).some((value) => value !== undefined),
+    "upstreamCredential, upstreamToken or gatewayToken",
+  );
+export type InterceptHost = z.infer<typeof InterceptHostSchema>;
+
 /** The file, `agentsafe.yaml`, as `version: 1` (deprecated) writes it: any of these sections; an unknown key is refused by name. */
 export const GatewayFileSchema = z.strictObject({
   version: z.literal(1),
@@ -661,14 +687,9 @@ export const GatewayFileSchema = z.strictObject({
       upstream: url.optional(),
       upstreamInsecure: z.boolean().optional(),
       upstreamPublicOnly: z.boolean().optional(),
-      upstreamCredential: z
-        .strictObject({
-          header: z.string().trim().min(1).max(64),
-          file: z.string().trim().min(1).max(500),
-        })
-        .optional(),
+      upstreamCredential: UpstreamCredentialSchema.optional(),
       upstreamToken: UpstreamTokenSchema.optional(),
-      gatewayToken: z.strictObject({ file: z.string().trim().min(1).max(500) }).optional(),
+      gatewayToken: GatewayTokenSchema.optional(),
       hosted: z.boolean().optional(),
       tenantKeyDigests: z.array(z.string()).optional(),
       rateLimit: z
@@ -891,12 +912,21 @@ export const GatewayFileV2Schema = GatewayFileSchema.omit({
               })
               .optional(),
             clientClaim: z.string().trim().min(1).max(200).optional(),
+            provider: z.enum(IDENTITY_PROVIDERS).optional(),
           }),
         )
         .min(1)
         .max(10)
         .optional(),
       agents: z.string().trim().regex(/^\//, "an absolute path").max(500).optional(),
+    })
+    .optional(),
+  /** Read by `agentsafe intercept` alone: what it presents to each host it governs. */
+  intercept: z
+    .strictObject({
+      hosts: z
+        .record(z.string().min(1).max(253), InterceptHostSchema)
+        .refine((hosts) => Object.keys(hosts).length <= 100, "at most 100 hosts"),
     })
     .optional(),
 });
@@ -932,6 +962,7 @@ interface ParsedGatewayFile {
   /** `version: 2` named your own policy, so no key in the environment can make it anything else. */
   readonly namesPolicy: boolean;
   readonly identity: IdentitySection | null;
+  readonly interceptHosts: Readonly<Record<string, InterceptHost>>;
 }
 
 /** What the command line may override; every field is optional and wins over everything else. */
@@ -981,7 +1012,7 @@ export class GatewayConfigError extends Error {
   public constructor(
     public readonly code: string,
     public readonly setting: string,
-    detail: string | null = null,
+    public readonly detail: string | null = null,
   ) {
     super(`${code}: ${setting}${detail === null ? "" : ` (${detail})`}`);
     this.name = "GatewayConfigError";
@@ -2031,6 +2062,7 @@ export class GatewayConfigLoader {
       acceptance: file?.acceptance !== undefined,
       allowInsecureLoopback,
     });
+    GatewayConfigLoader.checkEntra(identity, { upstreamToken, mcp });
     return {
       listen,
       hosted,
@@ -2280,13 +2312,23 @@ export class GatewayConfigLoader {
     };
     if (facts.credential) refuse("", "a minted token or a credential from a file, not both");
     if (facts.hosted) refuse("", "a hosted gateway mints no tokens in this release");
-    if (section.grant === "token_exchange") {
+    if (section.grant !== "client_credentials") {
       if (!facts.identityRequired) {
-        refuse(".grant", "token_exchange needs identity.required: true, for a token to exchange");
+        refuse(".grant", `${section.grant} needs identity.required: true, for a token to exchange`);
       }
       if (facts.noExchange !== null) refuse(".grant", facts.noExchange);
-    } else if (section.audience !== undefined) {
-      refuse(".audience", "an exchange's parameter; client_credentials takes resource or scope");
+    }
+    if (section.grant !== "token_exchange" && section.audience !== undefined) {
+      refuse(".audience", `token_exchange's parameter; ${section.grant} takes scope`);
+    }
+    if (section.grant === "on_behalf_of") {
+      if (section.resource !== undefined) refuse(".resource", "on_behalf_of takes scope");
+      if (section.scope === undefined) {
+        refuse(
+          ".scope",
+          "on_behalf_of needs the upstream's scope, such as api://<upstream>/.default",
+        );
+      }
     }
     return {
       tokenUrl: GatewayConfigLoader.authorityUrl(
@@ -2402,7 +2444,12 @@ export class GatewayConfigLoader {
           throw new GatewayConfigError("CONFIG_INVALID", `${setting}.issuer`, "given twice");
         }
         seen.add(issuer.issuer);
-        if (issuer.jwksFile === undefined && issuer.jwksUrl === undefined) {
+        const providerKeys =
+          issuer.provider === undefined ? null : GatewayConfigLoader.entraKeys(issuer, setting);
+        const jwksUrl =
+          issuer.jwksUrl ??
+          (issuer.jwksFile === undefined ? (providerKeys ?? undefined) : undefined);
+        if (issuer.jwksFile === undefined && jwksUrl === undefined) {
           throw new GatewayConfigError(
             "CONFIG_MISSING",
             `${setting}.jwksFile`,
@@ -2451,19 +2498,103 @@ export class GatewayConfigLoader {
           audience: issuer.audience,
           jwksFile: issuer.jwksFile ?? null,
           jwksUrl:
-            issuer.jwksUrl === undefined
+            jwksUrl === undefined
               ? null
               : GatewayConfigLoader.authorityUrl(
-                  issuer.jwksUrl,
+                  jwksUrl,
                   `${setting}.jwksUrl`,
                   facts.allowInsecureLoopback,
                 ),
           agentClaim,
           agentToken: issuer.agentToken ?? null,
           clientClaim: issuer.clientClaim ?? null,
+          provider: issuer.provider ?? null,
         };
       }),
     };
+  }
+
+  /**
+   * What Entra's rules ask of the settings that use its tokens. On-behalf-of
+   * sends the agent's token to the token endpoint, so every token the gateway
+   * admits must be that tenant's, and for the client that asks.
+   */
+  private static checkEntra(
+    identity: AgentIdentityConfig | null,
+    uses: {
+      readonly upstreamToken: OAuthTokenConfig | null;
+      readonly mcp: {
+        readonly token?: OAuthTokenConfig | null;
+        readonly oauth?: McpOAuthConfig | null;
+      } | null;
+    },
+  ): void {
+    const issuers = identity?.issuers ?? [];
+    const only = issuers.length === 1 ? issuers[0] : undefined;
+    for (const [setting, token] of [
+      ["gateway.upstreamToken", uses.upstreamToken],
+      ["mcp.upstreamToken", uses.mcp?.token ?? null],
+    ] as const) {
+      if (token?.grant !== "on_behalf_of") continue;
+      const refuse = (name: string, detail: string): never => {
+        throw new GatewayConfigError("CONFIG_INVALID", `${setting}.${name}`, detail);
+      };
+      if (only?.provider !== "entra") {
+        return refuse(
+          "grant",
+          "on_behalf_of sends agents' tokens to Entra: identity.issuers must be one issuer, with provider entra",
+        );
+      }
+      if (token.clientId !== only.audience) {
+        refuse("clientId", "the client agents' tokens are for: the same as the issuer's audience");
+      }
+      if (!isEntraTokenUrl(token.tokenUrl, only.issuer)) {
+        refuse("tokenUrl", "the same tenant's: https://<host>/<tenant id>/oauth2/v2.0/token");
+      }
+    }
+    const entra = issuers.filter(({ provider }) => provider === "entra");
+    for (const scope of entra.length === 0 ? [] : (uses.mcp?.oauth?.scopes ?? [])) {
+      if (!entra.some(({ audience }) => isEntraScope(scope, audience))) {
+        throw new GatewayConfigError(
+          "CONFIG_INVALID",
+          "mcp.oauth.scopes",
+          "a scope of the gateway's own registration: its name, or api://<the gateway's client id>/<name>",
+        );
+      }
+    }
+  }
+
+  /** Where an Entra tenant's keys are, once its entry says nothing the provider's own rules decide. */
+  private static entraKeys(
+    issuer: {
+      readonly issuer: string;
+      readonly agentClaim?: string | undefined;
+      readonly agentToken?: unknown;
+      readonly clientClaim?: string | undefined;
+      readonly jwksUrl?: string | undefined;
+    },
+    setting: string,
+  ): string {
+    for (const name of ["agentClaim", "agentToken", "clientClaim", "jwksUrl"] as const) {
+      if (issuer[name] !== undefined) {
+        throw new GatewayConfigError(
+          "CONFIG_INVALID",
+          `${setting}.${name}`,
+          name === "jwksUrl"
+            ? "provider entra finds the tenant's own keys: leave it out, or name a jwksFile"
+            : "provider entra says which claims name the agent and the person: leave it out",
+        );
+      }
+    }
+    const keys = entraKeysUrl(issuer.issuer);
+    if (keys === null) {
+      throw new GatewayConfigError(
+        "CONFIG_INVALID",
+        `${setting}.issuer`,
+        "one tenant's v2.0 issuer, https://login.microsoftonline.com/<tenant id>/v2.0: set requestedAccessTokenVersion to 2 on the gateway's app registration",
+      );
+    }
+    return keys;
   }
 
   private static subject(
@@ -2722,12 +2853,26 @@ export class GatewayConfigLoader {
   /** The file's shape, in either version, refused by the name of the first key that is wrong. */
   private static file(raw: unknown): ParsedGatewayFile {
     if (raw === null || raw === undefined) {
-      return { document: null, version: null, namesPolicy: false, identity: null };
+      return {
+        document: null,
+        version: null,
+        namesPolicy: false,
+        identity: null,
+        interceptHosts: {},
+      };
     }
     if (typeof raw === "object" && (raw as { version?: unknown }).version === 2) {
       const parsed = GatewayFileV2Schema.safeParse(raw);
       if (!parsed.success) return GatewayConfigLoader.refuseFile(parsed.error);
-      const { identity, authority, ...sections } = parsed.data;
+      const { identity, authority, intercept, ...sections } = parsed.data;
+      // A name the parser passes over, such as `__proto__`, is refused, not ignored.
+      const named = (raw as { intercept?: { hosts: object } }).intercept?.hosts ?? {};
+      const passed = Object.keys(named).find(
+        (name) => !Object.hasOwn(intercept?.hosts ?? {}, name),
+      );
+      if (passed !== undefined) {
+        throw new GatewayConfigError("CONFIG_INVALID", `intercept.hosts.${passed}`, "a host name");
+      }
       const kind =
         authority?.kind === "policy"
           ? "edge"
@@ -2743,11 +2888,18 @@ export class GatewayConfigLoader {
         version: 2,
         namesPolicy: authority?.kind === "policy",
         identity: identity ?? null,
+        interceptHosts: intercept?.hosts ?? {},
       };
     }
     const parsed = GatewayFileSchema.safeParse(raw);
     if (!parsed.success) return GatewayConfigLoader.refuseFile(parsed.error);
-    return { document: parsed.data, version: 1, namesPolicy: false, identity: null };
+    return {
+      document: parsed.data,
+      version: 1,
+      namesPolicy: false,
+      identity: null,
+      interceptHosts: {},
+    };
   }
 
   private static refuseFile(error: z.ZodError): never {
@@ -2789,6 +2941,41 @@ export class GatewayConfigLoader {
       );
     }
     return { requestsPerSecond: rate, burst: Number(burst) };
+  }
+
+  /** The hosts `intercept.hosts` gives a secret of their own, as the file spells them. */
+  public static interceptHosts(file: unknown): Readonly<Record<string, InterceptHost>> {
+    return GatewayConfigLoader.file(file).interceptHosts;
+  }
+
+  /**
+   * What to load for one governed host with an entry in `intercept.hosts`:
+   * the file and environment as they are, with that host's secrets in place
+   * of any the gateway was given for its one upstream.
+   */
+  public static forInterceptHost(
+    input: GatewayConfigInput,
+    host: InterceptHost,
+  ): GatewayConfigInput {
+    const file = input.file as { readonly gateway?: Record<string, unknown> };
+    return {
+      ...input,
+      env: {
+        ...input.env,
+        [ENVIRONMENT.upstreamCredentialHeader]: undefined,
+        [ENVIRONMENT.upstreamCredentialFile]: undefined,
+        [ENVIRONMENT.gatewayTokenFile]: undefined,
+      },
+      file: {
+        ...file,
+        gateway: {
+          ...file.gateway,
+          upstreamCredential: host.upstreamCredential,
+          upstreamToken: host.upstreamToken,
+          gatewayToken: host.gatewayToken,
+        },
+      },
+    };
   }
 
   /**

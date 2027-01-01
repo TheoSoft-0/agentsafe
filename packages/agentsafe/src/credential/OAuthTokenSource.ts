@@ -1,12 +1,12 @@
-import { createHash, randomUUID } from "node:crypto";
-import { importPKCS8, SignJWT } from "jose";
+import { createHash, createPrivateKey, randomUUID } from "node:crypto";
+import { decodeJwt, importPKCS8, SignJWT } from "jose";
 import { z } from "zod";
 import type { FetchLike } from "../handlers/HandlerRegistration.js";
 import type { SecretHandle } from "../secrets/SecretHandle.js";
 import { CredentialError } from "./CredentialError.js";
 import { CLIENT_ASSERTION_TYPE } from "./PrivateKeyJwtCredential.js";
 
-export const TOKEN_GRANTS = ["client_credentials", "token_exchange"] as const;
+export const TOKEN_GRANTS = ["client_credentials", "token_exchange", "on_behalf_of"] as const;
 export const CLIENT_AUTH_METHODS = [
   "private_key_jwt",
   "client_secret_basic",
@@ -34,6 +34,8 @@ export interface OAuthTokenConfig {
 }
 
 export const TOKEN_EXCHANGE_GRANT_TYPE = "urn:ietf:params:oauth:grant-type:token-exchange";
+/** Microsoft Entra's on-behalf-of flow: RFC 7523's grant with a parameter of its own. */
+export const JWT_BEARER_GRANT_TYPE = "urn:ietf:params:oauth:grant-type:jwt-bearer";
 const ACCESS_TOKEN_TYPE = "urn:ietf:params:oauth:token-type:access_token";
 const ASSERTION_LIFETIME_SECONDS = 60;
 const REFRESH_MARGIN_MS = 30_000;
@@ -89,14 +91,37 @@ export class OAuthTokenSource {
     await this.authenticate(new URLSearchParams());
   }
 
+  /** Whether a replacement for the key is one this can sign with, so a broken file does not displace a working key. */
+  public static accepts(
+    config: Pick<OAuthTokenConfig, "clientAuth" | "algorithm">,
+    value: Buffer,
+  ): boolean {
+    if (config.clientAuth !== "private_key_jwt") return true;
+    const pem = value.toString("utf8");
+    if (!pem.startsWith("-----BEGIN PRIVATE KEY-----")) return false;
+    try {
+      const { asymmetricKeyType, asymmetricKeyDetails } = createPrivateKey(pem);
+      return config.algorithm === "ES256"
+        ? asymmetricKeyDetails?.namedCurve === "prime256v1"
+        : asymmetricKeyType === "rsa" && (asymmetricKeyDetails?.modulusLength ?? 0) >= 2_048;
+    } catch {
+      return false;
+    }
+  }
+
   public get exchanges(): boolean {
-    return this.config.grant === "token_exchange";
+    return this.config.grant !== "client_credentials";
   }
 
   /** The token for a request: `agentToken` is what is exchanged, and is not used otherwise. */
   public async token(agentToken: string | null): Promise<string> {
     if (this.exchanges && agentToken === null) {
       throw new CredentialError("UPSTREAM_TOKEN_NEEDS_AGENT");
+    }
+    // Entra exchanges a person's token alone: another is not shown to it. The
+    // gateway verified this token when it admitted the request.
+    if (this.config.grant === "on_behalf_of" && decodeJwt(agentToken ?? "")["idtyp"] !== "user") {
+      throw new CredentialError("UPSTREAM_TOKEN_NEEDS_PERSON");
     }
     const subject = this.exchanges ? agentToken : null;
     const slot = subject === null ? "" : createHash("sha256").update(subject).digest("base64url");
@@ -156,12 +181,18 @@ export class OAuthTokenSource {
     const form = new URLSearchParams(
       subject === null
         ? { grant_type: "client_credentials" }
-        : {
-            grant_type: TOKEN_EXCHANGE_GRANT_TYPE,
-            subject_token: subject,
-            subject_token_type: ACCESS_TOKEN_TYPE,
-            requested_token_type: ACCESS_TOKEN_TYPE,
-          },
+        : config.grant === "on_behalf_of"
+          ? {
+              grant_type: JWT_BEARER_GRANT_TYPE,
+              assertion: subject,
+              requested_token_use: "on_behalf_of",
+            }
+          : {
+              grant_type: TOKEN_EXCHANGE_GRANT_TYPE,
+              subject_token: subject,
+              subject_token_type: ACCESS_TOKEN_TYPE,
+              requested_token_type: ACCESS_TOKEN_TYPE,
+            },
     );
     for (const name of ["scope", "resource", "audience"] as const) {
       const value = config[name];
