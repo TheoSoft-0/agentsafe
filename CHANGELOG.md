@@ -3,12 +3,47 @@
 Releases of `@decionis/agent-safe-pipeline` (the library) and `@decionis/agentsafe` (the runtime).
 Each entry names what an adopter can rely on and what they must do, if anything.
 
-## Unreleased
+## Library 1.10.0, runtime 1.10.0 — 2027-01-01
 
+A minor release under the [1.0 compatibility promise](./COMPATIBILITY.md#the-10-compatibility-promise),
+with a security fix. **Upgrade if you run `agentsafe intercept` with `gateway.upstreamCredential` or
+`gateway.gatewayToken` set.** The configuration file can now say who decides, and this release
+announces what 2.0.0 removes, at least six months ahead. Three previews are new, each off until you
+configure it: a gateway can verify which agent is asking, get a short-lived credential for each
+upstream, and let MCP clients sign in. None has been tried with Microsoft Entra yet. Everything else
+you run today starts as before; an older file prints a `DEPRECATED` line. The library is unchanged
+apart from its version, and Govern stays at 2.3.2.
+
+- Runtime, security fix: `agentsafe intercept` presented `gateway.upstreamCredential` and
+  `gateway.gatewayToken` to every host it governed, and over plain HTTP where a workload spoke it, instead
+  of to the one upstream they are for. Affected: runtime 0.7.0 to 1.9.0 (the token from 0.8.0), only with `--govern` and one of
+  those settings. `agentsafe proxy` is not affected. With either set, `intercept` now starts only for one
+  governed host with its TLS, and refuses a plaintext connection to it. **What to do:** upgrade. If you
+  governed more than one host, or plain HTTP, replace the credential and the token, since other hosts, the
+  network or the workload may have seen them.
+  [A secret of the gateway's own](./docs/gateway/transparent-interception.md#govern).
+- Runtime, preview: short-lived upstream credentials. With `gateway.upstreamToken` or `mcp.upstreamToken`,
+  the gateway gets an OAuth access token once a request is allowed and about to be sent, as itself
+  (`client_credentials`) or in exchange for the agent's own token (`token_exchange`, RFC 8693). No token,
+  nothing sent. Off unless configured. Nothing to do.
+  [Short-lived upstream credentials](./docs/gateway/upstream-tokens.md).
+- Runtime, preview: MCP clients can sign in to the gateway's `/mcp` with OAuth. With `mcp.oauth`, the
+  gateway says which of your identity providers to use, as MCP's authorization specification describes,
+  and verifies the token on every request. `identity.issuers[].clientClaim` reads a person's sign-in as
+  the client acting for them. Off unless configured. Nothing to do.
+  [MCP clients sign in with OAuth](./docs/gateway/mcp-sign-in.md).
+- Runtime, preview: agent identity. With `identity.issuers` and `identity.agents`, a gateway verifies the
+  token an agent presents in `AgentSafe-Agent-Token`, from any of up to ten identity providers, and
+  refuses a request whose agent it cannot verify, does not know or has suspended, before any policy is
+  asked. `identity.required: true` refuses a request with no token, reads included. A suspended agent is
+  refused on its next request, and what it had waiting does not run. The verified agent is the intent's
+  actor, and a policy reads `agent.id`, `agent.owner`, `agent.issuer` and `agent.on_behalf_of`. HTTP and
+  `/mcp`; needs `version: 2`. Off unless configured. Nothing to do.
+  [Agent identity](./docs/gateway/agent-identity.md).
 - Runtime: `agentsafe.yaml` has a `version: 2`, which names who decides instead of leaving it to be
   inferred: `authority.kind` is `policy` (your own signed policy), `decionis`, `edge` or `demo`, and a
   gateway that names none refuses to start. With `kind: policy`, a Decionis key that happens to be set
-  is not used. An enforcing gateway also states `identity.required`; this release accepts only `false`.
+  is not used. An enforcing gateway also states `identity.required`, `true` or `false`.
   [Version 2](./docs/gateway/configuration.md#version-2).
 - Runtime: **deprecated, and removed in 2.0.0:** `version: 1`, and a gateway that names no authority.
   Both work as before through 1.x, and each prints one `DEPRECATED` line at start. **What to do:**
@@ -20,6 +55,10 @@ Each entry names what an adopter can rely on and what they must do, if anything.
   later, set `authority.kind: decionis`; a key alone no longer switches that file.
 - Helm chart and the Linux package's example: `version: 2`, with `kind: decionis`. **What to do:** if
   you set `image.tag` to a runtime before 1.10.0, remove it; that runtime refuses the file.
+- Runtime, fix: the trusted executor (`agentsafe serve`) counts the life of a token it gets with
+  `private_key_jwt` from when it asked, not from when the answer arrived. A slow token server could make it
+  use a short-lived token after it expired. One that has expired on arrival is refused with
+  `DOWNSTREAM_TOKEN_INVALID`, and nothing is sent. Nothing to do.
 - Repository: what only a Decionis workspace or licence uses is in `packages/agentsafe/src/decionis`,
   a lint rule keeps the rest from importing it, and CI runs the built command line on a policy of its
   own with no route to any other host. Nothing to do.
